@@ -252,3 +252,28 @@ fn exits_when_the_editor_goes_away() {
     }
     panic!("server still running five seconds after its stdin closed");
 }
+
+#[test]
+fn package_and_adjacent_modules_resolve_from_a_nested_document() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/package/src");
+    let path = src.join("Nested/Main.pr");
+    let uri = format!("file://{}", path.display());
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut client = Client::start();
+    client.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri":uri, "languageId":"prism", "version":1, "text":text}}),
+    );
+    assert_eq!(client.diagnostics(), Vec::<Value>::new());
+    let line = text.lines().nth(4).unwrap();
+    for (name, file) in [
+        ("answer", "Answer.pr"),
+        ("local_value", "Nested/Adjacent.pr"),
+        ("group_by", "Data/Index.pr"),
+    ] {
+        let col = u32::try_from(line.find(name).unwrap()).unwrap();
+        let location = client.at("textDocument/definition", &uri, 4, col);
+        let target = location["uri"].as_str().unwrap_or_default();
+        assert!(target.ends_with(file), "{name}: {location}");
+    }
+}

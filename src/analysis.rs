@@ -5,7 +5,10 @@ use lsp_types::{
     Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location, NumberOrString, Url,
 };
 use prism::error::SourceMap;
-use prism::{Config, Error, SearchPath, TypeError, TypeSpan};
+use prism::index::occurrences;
+use prism::{
+    Config, Error, Root, SearchPath, Sym, TYPESPANS_FORMAT, TypeError, TypeSpan, TypeSpans,
+};
 
 use crate::lines::Lines;
 use crate::locate::Files;
@@ -61,6 +64,41 @@ impl Analysis {
     }
 }
 
+// Tooltip inference can reject an imported effect that ordinary checking
+// accepts. Keep the checker's verdict and navigation, and show declaration
+// types only for resolved globals. Local uses need actual expression types.
+fn declaration_hovers(
+    full: &str,
+    roots: &[Root],
+    cfg: &Config,
+    off: usize,
+) -> Result<prism::Analysis, Error> {
+    let checked = prism::check_validated_on_in(full, roots, cfg)?;
+    let occurrences = occurrences::extract(full, roots)?;
+    let spans = occurrences
+        .refs
+        .iter()
+        .filter(|r| r.module.is_empty() && r.local.is_none() && r.start >= off)
+        .filter_map(|r| {
+            let ty = checked.interface.env.get(&Sym::from(r.target.as_str()))?;
+            Some(TypeSpan {
+                start: r.start - off,
+                end: r.end - off,
+                rendered: ty.show(),
+                level: Default::default(),
+            })
+        })
+        .collect();
+    Ok(prism::Analysis {
+        checked,
+        occurrences,
+        typespans: TypeSpans {
+            format: TYPESPANS_FORMAT,
+            spans,
+        },
+    })
+}
+
 pub fn analyze(
     uri: &Url,
     version: i32,
@@ -78,7 +116,15 @@ pub fn analyze(
         version,
         ..Analysis::default()
     };
-    let a = match prism::analyze(&full, &search.roots, &Config::default()) {
+    let cfg = Config::default();
+    let result = prism::analyze(&full, &search.roots, &cfg).or_else(|e| {
+        if e.origin().is_some() {
+            declaration_hovers(&full, &search.roots, &cfg, off)
+        } else {
+            Err(e)
+        }
+    });
+    let a = match result {
         Ok(a) => a,
         Err(e) => {
             out.diagnostics
@@ -253,5 +299,37 @@ fn diagnostic(
         source: Some(SOURCE.to_string()),
         message,
         ..Diagnostic::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prism::{default_roots, with_prelude};
+    use std::path::Path;
+    use std::thread;
+
+    #[test]
+    fn declaration_hovers_keep_imports_and_skip_shadowed_locals() {
+        thread::Builder::new()
+            .stack_size(crate::STACK)
+            .spawn(|| {
+                let text = "import Data.List (reverse)\nfn f() = reverse([1])\nfn g(reverse : Int) = reverse\n";
+                let full = with_prelude(text);
+                let result = declaration_hovers(
+                    &full,
+                    &default_roots(Path::new(".")),
+                    &Config::default(),
+                    full.len() - text.len(),
+                ).unwrap();
+                let start = text.find("reverse([").unwrap();
+                let end = text.rfind("reverse").unwrap();
+                let spans = result.typespans.spans;
+                assert!(spans.iter().any(|s| s.start == start && s.rendered.contains("List")));
+                assert!(!spans.iter().any(|s| s.start == end));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

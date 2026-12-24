@@ -4,12 +4,16 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
 ### Changed
 
-- Built against Prism v0.24.0: one `prism::analyze` pass per edit, and the compiler's own `search_path` for projects, so a custom prelude is honoured.
+- Updated the embedded compiler, formatter and standard library to Prism v0.36.0.
+- Resolve imports beside the open file and through `prism.pr` and `prism.toml` packages using the same search path as `prism check`.
 - Go to definition reads the compiler's definition table instead of scanning outlines, so members whose name appears earlier in their declaration land on the right word.
 - Errors inside an imported module are reported on its `import` line, with a link to the place in the module.
 - Hover types come straight from the compiler, which now drops silent open rows itself.
+- If hover inference rejects an import that passes checking, keep navigation and show declaration types for global references.
 
 ### Added
 

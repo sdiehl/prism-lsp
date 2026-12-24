@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 
 use prism::driver::PRELUDE;
 use prism::flags::DynFlags;
+use prism::project::file_search_path;
 use prism::stdlib::STDLIB;
-use prism::{Root, SearchPath, default_roots};
+use prism::{Root, SearchPath};
 
 const PRELUDE_FILE: &str = "prelude.pr";
 const EXT: &str = "pr";
@@ -12,11 +13,7 @@ const EXT: &str = "pr";
 /// The module search path and prelude for a file, resolved the way `prism check`
 /// resolves them. A manifest that does not load leaves the file standalone.
 pub fn search_for(file: &Path) -> SearchPath {
-    prism::search_path(file, &DynFlags::from_env()).unwrap_or_else(|_| SearchPath {
-        project: None,
-        roots: default_roots(file.parent().unwrap_or(Path::new("."))),
-        prelude: None,
-    })
+    file_search_path(file, &DynFlags::from_env())
 }
 
 /// The files definitions are written in, the embedded ones included.

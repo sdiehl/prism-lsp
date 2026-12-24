@@ -1,0 +1,5 @@
+import Answer (answer)
+import Adjacent (local_value)
+import Data.Index (group_by)
+
+fn main() = println(group_by(\(x) -> x, [answer(), local_value()]))

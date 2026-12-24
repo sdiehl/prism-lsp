@@ -1,6 +1,6 @@
 [package]
 name = "prism-lsp"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Stephen Diehl <stephen.m.diehl@gmail.com>"]
 edition = "2024"
 license = "MIT"
@@ -11,7 +11,7 @@ description = "Language server for the Prism programming language."
 crossbeam-channel = "0.5"
 lsp-server = "0.7"
 lsp-types = "0.95"
-prism = { git = "https://github.com/sdiehl/prism", tag = "v0.24.0", default-features = false, features = ["project"] }
+prism = { git = "https://github.com/sdiehl/prism", tag = "v0.36.0" }
 serde = "1"
 serde_json = "1"
 

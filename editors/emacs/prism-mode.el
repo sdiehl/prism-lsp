@@ -1,7 +1,7 @@
 ;;; prism-mode.el --- Major mode for the Prism language -*- lexical-binding: t; -*-
 
 ;; Author: Stephen Diehl
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 ;; URL: https://github.com/sdiehl/prism-lsp

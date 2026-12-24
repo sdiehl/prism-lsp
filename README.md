@@ -9,11 +9,11 @@ A language server for [Prism](https://github.com/sdiehl/prism). It links the Pri
 - **Document symbols** with constructors and operations nested under their declarations.
 - **Formatting** with the canonical `prism fmt` layout.
 
-Projects are found by walking up to the nearest `prism.toml`, and its `src` directory and path dependencies join the module search path. A file outside a project resolves imports against its own directory.
+Projects are found by walking up to the nearest `prism.pr` or `prism.toml`. Imports look beside the open file first, then in the package and its dependencies. A file outside a project resolves imports against its own directory.
 
 ## Install
 
-Prebuilt binaries for macOS arm64 and Linux x64/arm64, and the VS Code extension, are attached to each [GitHub release](https://github.com/sdiehl/prism-lsp/releases). Put `prism-lsp` on your `PATH`. To build from source:
+Prebuilt binaries for macOS arm64 and Linux x64/arm64, and the VS Code extension, are attached to each [GitHub release](https://github.com/sdiehl/prism-lsp/releases). Put `prism-lsp` on your `PATH`. Source builds require Rust 1.100 and LLVM 22 development libraries. Set `LLVM_SYS_221_PREFIX` to the LLVM installation prefix if `llvm-config` is outside your `PATH`.
 
 ```sh
 cargo install --git https://github.com/sdiehl/prism-lsp
@@ -31,7 +31,7 @@ vim.filetype.add({ extension = { pr = "prism" } })
 vim.lsp.config("prism", {
   cmd = { "prism-lsp" },
   filetypes = { "prism" },
-  root_markers = { "prism.toml", ".git" },
+  root_markers = { "prism.pr", "prism.toml", ".git" },
 })
 vim.lsp.enable("prism")
 ```

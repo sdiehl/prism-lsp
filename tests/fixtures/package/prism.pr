@@ -1,0 +1,9 @@
+import Project (..)
+
+fn config() : Project =
+  { project("editor-test", "0.1.0")
+  | authors = ["Prism"]
+  , maintainers = ["Prism"]
+  , license = "MIT"
+  , entry = "src/Nested/Main.pr"
+  }
