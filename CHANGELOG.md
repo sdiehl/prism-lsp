@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the embedded compiler, formatter and standard library to Prism v0.38.0.
+
 ## [0.2.0] - 2026-12-25
 
 ### Changed
