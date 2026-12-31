@@ -1,0 +1,13 @@
+{
+  "name": "prism-lsp",
+  "description": "Prism language server: diagnostics after edits, hover, definitions, references",
+  "author": { "name": "Stephen Diehl" },
+  "homepage": "https://github.com/sdiehl/prism-lsp",
+  "license": "MIT",
+  "lspServers": {
+    "prism": {
+      "command": "prism-lsp",
+      "extensionToLanguage": { ".pr": "prism" }
+    }
+  }
+}

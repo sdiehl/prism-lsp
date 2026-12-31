@@ -1,0 +1,13 @@
+{
+  "name": "prism",
+  "description": "Prism language support for Claude Code",
+  "owner": { "name": "Stephen Diehl" },
+  "plugins": [
+    {
+      "name": "prism-lsp",
+      "description": "Prism language server: diagnostics after edits, hover, definitions, references",
+      "source": "./editors/claude",
+      "category": "development"
+    }
+  ]
+}

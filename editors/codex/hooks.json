@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/prism-check.py\"",
+            "statusMessage": "Checking Prism",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

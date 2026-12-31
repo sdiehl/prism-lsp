@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- A Claude Code plugin, installed from this repository as a marketplace.
+- A Codex hook that checks the Prism files each patch touches.
+
 ### Changed
 
 - The server runs the installed `prism` instead of embedding a compiler, so it follows your Prism version and builds without LLVM. It needs Prism 0.42 or later on `PATH`, or named by `PRISM_LSP_PRISM`.

@@ -23,6 +23,29 @@ cargo install --git https://github.com/sdiehl/prism-lsp
 
 or from a checkout, `cargo install --path .`.
 
+## Claude Code
+
+With `prism-lsp` and `prism` on your `PATH`, add this repository as a plugin marketplace and install the plugin:
+
+```
+/plugin marketplace add sdiehl/prism-lsp
+/plugin install prism-lsp@prism
+```
+
+Claude then sees type errors after each edit to a `.pr` file, and can ask for hovers, definitions, references and document symbols. If the server does not start, the Errors tab of `/plugin` says why.
+
+## Codex
+
+Codex has no language server client, so `editors/codex` holds a hook that runs `prism check` on the files each patch touched and hands any errors back to the model. It needs `python3` and `prism` on your `PATH`. From a checkout of this repository, copy it into your project, which must be a git repository:
+
+```sh
+mkdir -p /path/to/project/.codex/hooks
+cp -n editors/codex/hooks.json /path/to/project/.codex/
+cp editors/codex/hooks/prism-check.py /path/to/project/.codex/hooks/
+```
+
+If the project already has a `.codex/hooks.json`, merge the `PostToolUse` entry into it by hand. Then start Codex in the project and trust the hook with `/hooks`. Codex skips it until you do, and asks again if the hook changes. Edits made through shell commands are not checked.
+
 ## Neovim
 
 Neovim 0.11 or later:
