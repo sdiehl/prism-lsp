@@ -1,11 +1,11 @@
 # prism-lsp
 
-A language server for [Prism](https://github.com/sdiehl/prism). It links the Prism compiler as a library and answers from the same checker that `prism check` runs.
+A language server for [Prism](https://github.com/sdiehl/prism). It runs the `prism` on your `PATH` and answers from the same checker that `prism check` runs, so it always agrees with the compiler you have installed.
 
-- **Diagnostics** with error codes, notes, help, and related labels, refreshed as you type.
-- **Hover** shows the inferred type of any expression, binder, or pattern variable, plus the `-- |` doc comment of the name under the cursor.
+- **Diagnostics** with error codes and related locations, refreshed as you type.
+- **Hover** shows the inferred type of an expression or a variable, plus the `-- |` doc comment of the name under the cursor.
 - **Go to definition** for top-level names, constructors, effect operations, and class methods: in the current file, in project modules, and in the prelude and standard library.
-- **Find references** to top-level names within a file.
+- **Find references** to top-level names and locals within a file.
 - **Document symbols** with constructors and operations nested under their declarations.
 - **Formatting** with the canonical `prism fmt` layout.
 
@@ -13,13 +13,15 @@ Projects are found by walking up to the nearest `prism.pr` or `prism.toml`. Impo
 
 ## Install
 
-Prebuilt binaries for macOS arm64 and Linux x64/arm64, and the VS Code extension, are attached to each [GitHub release](https://github.com/sdiehl/prism-lsp/releases). Put `prism-lsp` on your `PATH`. Source builds require Rust 1.100 and LLVM 22 development libraries. Set `LLVM_SYS_221_PREFIX` to the LLVM installation prefix if `llvm-config` is outside your `PATH`.
+Prebuilt binaries for macOS arm64 and Linux x64/arm64, and the VS Code extension, are attached to each [GitHub release](https://github.com/sdiehl/prism-lsp/releases). Put `prism-lsp` on your `PATH`, next to [`prism`](https://github.com/sdiehl/prism/releases) 0.42 or later. To use a `prism` from elsewhere, set `PRISM_LSP_PRISM` to its path.
+
+To build from source with Rust 1.100:
 
 ```sh
 cargo install --git https://github.com/sdiehl/prism-lsp
 ```
 
-or from a checkout, `cargo install --path .`. The compiler is a git dependency pinned to a Prism release, so the server agrees with that release of `prism`.
+or from a checkout, `cargo install --path .`.
 
 ## Neovim
 

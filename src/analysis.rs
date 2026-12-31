@@ -1,42 +1,49 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::SystemTime;
+use std::{fs, io};
 
 use lsp_types::{
-    Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location, NumberOrString, Url,
+    Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location, NumberOrString,
+    SymbolKind, Url,
 };
-use prism::error::SourceMap;
-use prism::index::occurrences;
-use prism::{
-    Config, Error, Root, SearchPath, Sym, TYPESPANS_FORMAT, TypeError, TypeSpan, TypeSpans,
-};
+use serde::Deserialize;
 
+use crate::Res;
+use crate::compiler::{Context, Place, Problem, Scratch, context};
 use crate::lines::Lines;
-use crate::locate::Files;
+use crate::syntax::{Import, Name, Sense, Syntax, scan};
 
-const SOURCE: &str = "prism";
-
-/// What the compiler says about one version of one document, in its own coordinates.
+/// What the compiler says about one version of one document.
 #[derive(Default)]
 pub struct Analysis {
     pub version: i32,
+    pub file: PathBuf,
+    pub context: Option<Context>,
     pub diagnostics: Vec<Diagnostic>,
-    pub types: Vec<TypeSpan>,
-    pub refs: Vec<Ref>,
-    pub defs: HashMap<String, Def>,
+    pub syntax: Syntax,
+    types: Vec<Typed>,
+    // The general types of top-level names, by module and then name.
+    schemes: HashMap<String, HashMap<String, String>>,
 }
 
-/// A resolved reference: `text[start..end]` means `target`. A local carries the
-/// offset of its binder, and its target is only the name as written.
-#[derive(Clone, Debug)]
-pub struct Ref {
-    pub start: usize,
-    pub end: usize,
-    pub target: String,
-    pub local: Option<usize>,
+#[derive(Deserialize)]
+struct Typed {
+    start: usize,
+    end: usize,
+    #[serde(rename = "type")]
+    ty: String,
+}
+
+#[derive(Deserialize)]
+struct Types {
+    spans: Vec<Typed>,
 }
 
 /// Where a name is written: in `file`, or in the document itself when `None`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Def {
     pub file: Option<PathBuf>,
     pub start: usize,
@@ -44,292 +51,382 @@ pub struct Def {
 }
 
 impl Analysis {
-    /// The innermost typed span covering `offset`.
-    pub fn type_at(&self, offset: usize) -> Option<&TypeSpan> {
+    /// The type and extent of the innermost expression covering `at`.
+    pub fn type_at(&self, at: usize) -> Option<(&str, (usize, usize))> {
         self.types
             .iter()
-            .filter(|s| s.start <= offset && offset < s.end)
-            .min_by_key(|s| s.end - s.start)
+            .filter(|t| t.start <= at && at < t.end)
+            .min_by_key(|t| t.end - t.start)
+            .map(|t| (t.ty.as_str(), (t.start, t.end)))
     }
 
-    pub fn ref_at(&self, offset: usize) -> Option<&Ref> {
-        self.refs
+    fn type_of(&self, start: usize, end: usize) -> Option<&str> {
+        self.types
             .iter()
-            .find(|r| r.start <= offset && offset <= r.end)
+            .find(|t| (t.start, t.end) == (start, end))
+            .map(|t| t.ty.as_str())
     }
 
-    /// Where a top-level name is defined.
-    pub fn def(&self, target: &str) -> Option<&Def> {
-        self.defs.get(target)
-    }
-}
-
-// Tooltip inference can reject an imported effect that ordinary checking
-// accepts. Keep the checker's verdict and navigation, and show declaration
-// types only for resolved globals. Local uses need actual expression types.
-fn declaration_hovers(
-    full: &str,
-    roots: &[Root],
-    cfg: &Config,
-    off: usize,
-) -> Result<prism::Analysis, Error> {
-    let checked = prism::check_validated_on_in(full, roots, cfg)?;
-    let occurrences = occurrences::extract(full, roots)?;
-    let spans = occurrences
-        .refs
-        .iter()
-        .filter(|r| r.module.is_empty() && r.local.is_none() && r.start >= off)
-        .filter_map(|r| {
-            let ty = checked.interface.env.get(&Sym::from(r.target.as_str()))?;
-            Some(TypeSpan {
-                start: r.start - off,
-                end: r.end - off,
-                rendered: ty.show(),
-                level: Default::default(),
-            })
+    /// The type of a name in the text. The compiler types expressions only, so
+    /// a binder takes its type from a use.
+    pub fn name_type(&self, name: &Name) -> Option<&str> {
+        self.type_of(name.start, name.end).or_else(|| {
+            let uses = self.syntax.names.iter();
+            uses.filter(|n| matches!(name.sense, Sense::Local(_)) && n.sense == name.sense)
+                .find_map(|n| self.type_of(n.start, n.end))
         })
-        .collect();
-    Ok(prism::Analysis {
-        checked,
-        occurrences,
-        typespans: TypeSpans {
-            format: TYPESPANS_FORMAT,
-            spans,
-        },
-    })
-}
-
-pub fn analyze(
-    uri: &Url,
-    version: i32,
-    text: &str,
-    search: &SearchPath,
-    files: &Files,
-) -> Analysis {
-    let full = search.with_prelude(text);
-    let off = SourceMap::new(&full).prelude_len();
-    let lines = Lines::new(text);
-    let user =
-        |start: usize, end: usize| (start >= off).then(|| (start - off, end.max(start) - off));
-
-    let mut out = Analysis {
-        version,
-        ..Analysis::default()
-    };
-    let cfg = Config::default();
-    let result = prism::analyze(&full, &search.roots, &cfg).or_else(|e| {
-        if e.origin().is_some() {
-            declaration_hovers(&full, &search.roots, &cfg, off)
-        } else {
-            Err(e)
-        }
-    });
-    let a = match result {
-        Ok(a) => a,
-        Err(e) => {
-            out.diagnostics
-                .push(error_diagnostic(uri, text, &lines, off, &e, search, files));
-            return out;
-        }
-    };
-    for w in &a.checked.reports.warnings {
-        if let Some((s, e)) = user(w.span.start, w.span.end) {
-            out.diagnostics.push(diagnostic(
-                &lines,
-                s,
-                e,
-                DiagnosticSeverity::WARNING,
-                w.msg.clone(),
-            ));
-        }
     }
-    out.types = a.typespans.spans;
-    out.refs = a
-        .occurrences
-        .refs
-        .into_iter()
-        .filter(|r| r.module.is_empty())
-        .filter_map(|r| {
-            let (start, end) = user(r.start, r.end)?;
-            Some(Ref {
-                start,
-                end,
-                target: r.target,
-                local: r.local.map(|b| b.saturating_sub(off)),
-            })
-        })
-        .collect();
-    let prelude = files.prelude(search);
-    for d in a.occurrences.defs {
-        let def = if !d.module.is_empty() {
-            files.module(&d.module, &search.roots).map(|f| Def {
-                file: Some(f),
-                start: d.start,
-                end: d.end,
-            })
-        } else if let Some((start, end)) = user(d.start, d.end) {
-            Some(Def {
-                file: None,
-                start,
-                end,
-            })
-        } else {
-            prelude.clone().map(|f| Def {
-                file: Some(f),
-                start: d.start,
-                end: d.end,
-            })
+
+    /// The declared type of a top-level name in `file`.
+    pub fn scheme(&self, file: Option<&Path>, name: &str) -> Option<&str> {
+        let module = match (file, &self.context) {
+            (None, _) => String::new(),
+            (Some(f), Some(cx)) if f == cx.prelude() => "Base".into(),
+            (Some(f), Some(cx)) => cx.name_of(f, &self.file)?,
+            _ => return None,
         };
-        if let Some(def) = def {
-            out.defs.entry(d.name).or_insert(def);
-        }
+        Some(self.schemes.get(&module)?.get(name)?.as_str())
     }
-    out
 }
 
-fn error_diagnostic(
-    uri: &Url,
-    text: &str,
-    lines: &Lines,
-    off: usize,
-    e: &Error,
-    search: &SearchPath,
-    files: &Files,
-) -> Diagnostic {
-    let mut message = format!("{}: {e}", e.kind());
-    let mut related = Vec::new();
-    // An error inside an imported module indexes that module's source: point
-    // at its import here and link the place in the module.
-    let (start, end, place) = match e.origin() {
-        Some(origin) => {
-            let at = import_of(text, &origin.module).unwrap_or((0, 0));
-            let file = files.module(&origin.module, &search.roots);
-            let source = origin
-                .source
-                .clone()
-                .or_else(|| std::fs::read_to_string(file.as_ref()?).ok());
-            let place = file
-                .zip(source)
-                .and_then(|(f, s)| Some((Url::from_file_path(f).ok()?, s)));
-            message = format!("in module {}: {message}", origin.module);
-            (at.0, at.1, place)
+type Stamp = Vec<Option<SystemTime>>;
+
+/// Checks documents, asking the driver about a directory only when a manifest
+/// above it has changed.
+#[derive(Default)]
+pub struct Checker {
+    contexts: HashMap<PathBuf, (Stamp, Context)>,
+}
+
+impl Checker {
+    fn context(&mut self, file: &Path) -> Res<Context> {
+        let dir = file.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let stamp: Stamp = dir
+            .ancestors()
+            .flat_map(|d| ["prism.pr", "prism.toml"].map(|m| modified(&d.join(m)).ok()))
+            .collect();
+        if let Some((old, found)) = self.contexts.get(&dir)
+            && *old == stamp
+            && found.home.is_dir()
+        {
+            return Ok(found.clone());
         }
-        None => {
-            let span = e
-                .primary_span()
-                .filter(|s| s.start >= off)
-                .map(|s| (s.start - off, s.end - off));
-            let (s, e) = match span {
-                Some((s, e)) if e > s => (s, e),
-                Some((s, _)) => (s, s + 1),
-                None => (0, 0),
-            };
-            (s, e, None)
-        }
-    };
-    let module_loc = |span: std::ops::Range<usize>| {
-        let (url, source) = place.as_ref()?;
-        Some(Location::new(
-            url.clone(),
-            Lines::new(source).range(span.start, span.end),
-        ))
-    };
-    if let Some(loc) = e.primary_span().and_then(module_loc) {
-        related.push(DiagnosticRelatedInformation {
-            location: loc,
-            message: e.to_string(),
-        });
+        let found = context(file)?;
+        self.contexts.insert(dir, (stamp, found.clone()));
+        Ok(found)
     }
-    if let Error::Type(TypeError::Kind(diag)) = e {
-        for note in &diag.notes {
-            message.push_str(&format!("\nnote: {note}"));
+
+    /// Checks `text` as the contents of the document at `uri`.
+    pub fn check(
+        &mut self,
+        uri: &Url,
+        version: i32,
+        text: &str,
+        old: Option<&Analysis>,
+    ) -> Analysis {
+        let file = uri
+            .to_file_path()
+            .unwrap_or_else(|()| PathBuf::from("untitled.pr"));
+        let mut out = Analysis {
+            version,
+            file,
+            ..Analysis::default()
+        };
+        if let Err(e) = self.run(uri, text, old, &mut out) {
+            out.diagnostics.push(Diagnostic {
+                severity: Some(DiagnosticSeverity::ERROR),
+                source: Some("prism".into()),
+                message: e.to_string(),
+                ..Diagnostic::default()
+            });
         }
-        if let Some(help) = &diag.help {
-            message.push_str(&format!("\nhelp: {help}"));
+        out
+    }
+
+    fn run(
+        &mut self,
+        uri: &Url,
+        text: &str,
+        old: Option<&Analysis>,
+        out: &mut Analysis,
+    ) -> Res<()> {
+        let cx = self.context(&out.file)?;
+        let scratch = Scratch::new()?;
+        let staged = scratch.write(&out.file, text)?;
+        let rows = cx.tokens(&staged)?;
+        out.syntax = scan(text, &rows);
+        if rows.is_empty() {
+            // Text that does not lex keeps the outline it had.
+            out.syntax.items = old.map(|a| a.syntax.items.clone()).unwrap_or_default();
         }
-        for (span, msg) in &diag.labels {
-            let location = if place.is_some() {
-                module_loc(span.start..span.end)
+        let dir = out.file.parent();
+        let ask = |mode| cx.frontend(&[mode], dir, &staged);
+        let (problems, types, schemes) = thread::scope(|s| {
+            let types = s.spawn(|| ask("doc-check"));
+            let schemes = s.spawn(|| ask("interfaces"));
+            (ask("check-diagnostics"), types.join(), schemes.join())
+        });
+        // A program with errors has no types: these two then report the errors again.
+        if let Ok(Ok(types)) = types {
+            out.types = serde_json::from_str::<Types>(&types).map_or(Vec::new(), |t| t.spans);
+        }
+        if let Ok(Ok(schemes)) = schemes {
+            for line in schemes.lines() {
+                let (module, rest) = line.split_once('\t').unwrap_or(("", line));
+                if let Some((name, ty)) = rest.split_once(" : ") {
+                    let names = out.schemes.entry(module.into()).or_default();
+                    names.insert(name.into(), ty.into());
+                }
+            }
+        }
+        let problems = problems?;
+        let problems: Vec<Problem> = serde_json::from_str(&problems)
+            .map_err(|_| format!("unexpected answer from prism: {}", problems.trim()))?;
+        let report = Report {
+            uri,
+            text,
+            staged: &staged,
+            file: &out.file,
+            cx: &cx,
+            imports: &out.syntax.imports,
+        };
+        out.diagnostics = problems.iter().map(|p| report.diagnostic(p)).collect();
+        out.context = Some(cx);
+        Ok(())
+    }
+}
+
+struct Report<'a> {
+    uri: &'a Url,
+    text: &'a str,
+    staged: &'a Path,
+    file: &'a Path,
+    cx: &'a Context,
+    imports: &'a [Import],
+}
+
+impl Report<'_> {
+    fn diagnostic(&self, p: &Problem) -> Diagnostic {
+        let mut message = p.message.clone();
+        let mut related = Vec::new();
+        let mut relate = |place: &Place, message: &str| {
+            related.extend(
+                self.location(place)
+                    .map(|location| DiagnosticRelatedInformation {
+                        location,
+                        message: message.into(),
+                    }),
+            );
+        };
+        // An error inside an imported module is shown at its import, with a link
+        // to the place in the module.
+        let (start, end) = match &p.primary {
+            Some(at) if at.file == self.staged => (at.start, at.end.max(at.start + 1)),
+            Some(at) => {
+                relate(at, &p.message);
+                let name = self.cx.name_of(&at.file, self.file).unwrap_or_default();
+                message = format!("in module {name}: {message}");
+                self.import(|i| self.cx.module(&i.module, self.file).as_ref() == Some(&at.file))
+            }
+            None => {
+                let missing = p.message.strip_prefix("missing module ");
+                self.import(|i| Some(i.module.as_str()) == missing)
+            }
+        };
+        if let Some(at) = &p.secondary {
+            relate(at, "see also");
+        }
+        let warning = p.severity.as_deref() == Some("warning");
+        Diagnostic {
+            range: Lines::new(self.text).range(start, end),
+            severity: Some(if warning {
+                DiagnosticSeverity::WARNING
             } else {
-                (span.start >= off).then(|| {
-                    Location::new(uri.clone(), lines.range(span.start - off, span.end - off))
-                })
-            };
-            if let Some(location) = location {
-                related.push(DiagnosticRelatedInformation {
-                    location,
-                    message: msg.clone(),
-                });
+                DiagnosticSeverity::ERROR
+            }),
+            code: Some(NumberOrString::String(p.code.clone())),
+            source: Some("prism".into()),
+            message,
+            related_information: (!related.is_empty()).then_some(related),
+            ..Diagnostic::default()
+        }
+    }
+
+    fn import(&self, is: impl Fn(&Import) -> bool) -> (usize, usize) {
+        let found = self.imports.iter().find(|i| is(i));
+        found.map_or((0, 0), |i| i.span)
+    }
+
+    fn location(&self, at: &Place) -> Option<Location> {
+        if at.file == self.staged {
+            let range = Lines::new(self.text).range(at.start, at.end);
+            return Some(Location::new(self.uri.clone(), range));
+        }
+        let text = fs::read_to_string(&at.file).ok()?;
+        let range = Lines::new(&text).range(at.start, at.end);
+        Some(Location::new(Url::from_file_path(&at.file).ok()?, range))
+    }
+}
+
+fn modified(file: &Path) -> io::Result<SystemTime> {
+    fs::metadata(file)?.modified()
+}
+
+/// Finds definitions, reading other modules as they are needed.
+#[derive(Default)]
+pub struct Modules {
+    read: HashMap<PathBuf, (SystemTime, Arc<Syntax>)>,
+}
+
+impl Modules {
+    fn syntax(&mut self, cx: &Context, file: &Path) -> Option<Arc<Syntax>> {
+        let now = modified(file).ok()?;
+        if let Some((then, syntax)) = self.read.get(file)
+            && *then == now
+        {
+            return Some(Arc::clone(syntax));
+        }
+        let text = fs::read_to_string(file).ok()?;
+        let syntax = Arc::new(scan(&text, &cx.tokens(file).ok()?));
+        self.read
+            .insert(file.to_path_buf(), (now, Arc::clone(&syntax)));
+        Some(syntax)
+    }
+
+    /// Where a name in the document is defined.
+    pub fn definition(&mut self, a: &Analysis, name: &Name) -> Option<Def> {
+        let here = |(start, end)| Def {
+            file: None,
+            start,
+            end,
+        };
+        let module = |file| Def {
+            file: Some(file),
+            start: 0,
+            end: 0,
+        };
+        let cx = a.context.as_ref();
+        match &name.sense {
+            Sense::Local(at) => {
+                let binder = a.syntax.names.iter().find(|n| n.start == *at)?;
+                Some(here((binder.start, binder.end)))
+            }
+            Sense::Module => cx?.module(&name.text, &a.file).map(module),
+            Sense::From(from) => {
+                let file = cx?.module(from, &a.file)?;
+                let found = self.export(cx?, &file, &name.text, false, &mut Vec::new());
+                Some(found?.def)
+            }
+            Sense::Value | Sense::Type => {
+                let ty = name.sense == Sense::Type;
+                if let Some((_, sel)) = declared(&a.syntax, &name.text, ty, true) {
+                    return Some(here(sel));
+                }
+                self.imported(cx?, a, &name.text, ty)
             }
         }
     }
-    Diagnostic {
-        code: Some(NumberOrString::String(e.code().as_str().to_string())),
-        related_information: (!related.is_empty()).then_some(related),
-        ..diagnostic(lines, start, end, DiagnosticSeverity::ERROR, message)
-    }
-}
 
-// The `import` line naming `module`, as a range in `text`.
-fn import_of(text: &str, module: &str) -> Option<(usize, usize)> {
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        let body = line.trim_end();
-        let named = body
-            .strip_prefix("import ")
-            .map(|rest| rest.split_whitespace().next() == Some(module));
-        if named == Some(true) {
-            return Some((at, at + body.len()));
+    fn imported(&mut self, cx: &Context, a: &Analysis, text: &str, ty: bool) -> Option<Def> {
+        let (scope, word) = match text.rsplit_once('.') {
+            Some((scope, word)) => (Some(scope), word),
+            None => (None, text),
+        };
+        let imports = a.syntax.imports.iter().filter(|i| {
+            scope.is_none_or(|scope| i.alias.as_deref() == Some(scope) || i.module == scope)
+        });
+        let mut found = None;
+        for import in imports {
+            let Some(file) = cx.module(&import.module, &a.file) else {
+                continue;
+            };
+            let Some(export) = self.export(cx, &file, word, ty, &mut Vec::new()) else {
+                continue;
+            };
+            // A name that is listed wins over one that a whole module brings.
+            match &import.names {
+                Some(names) if export.listed(names, word) => return Some(export.def),
+                Some(_) if scope.is_none() => {}
+                _ => found = found.or(Some(export.def)),
+            }
         }
-        at += line.len();
+        if found.is_some() || scope.is_some() {
+            return found;
+        }
+        let export = self.export(cx, &cx.prelude(), word, ty, &mut Vec::new())?;
+        Some(export.def)
     }
-    None
+
+    // The definition a module exports under `name`, its own or passed on. The
+    // prelude exports everything it declares or imports.
+    fn export(
+        &mut self,
+        cx: &Context,
+        file: &Path,
+        name: &str,
+        ty: bool,
+        seen: &mut Vec<PathBuf>,
+    ) -> Option<Export> {
+        if seen.iter().any(|f| f == file) {
+            return None;
+        }
+        seen.push(file.to_path_buf());
+        let syntax = self.syntax(cx, file)?;
+        let open = file == cx.prelude();
+        if let Some((owner, (start, end))) = declared(&syntax, name, ty, open) {
+            let file = Some(file.to_path_buf());
+            return Some(Export {
+                owner: owner.to_string(),
+                def: Def { file, start, end },
+            });
+        }
+        let mut imports = syntax.imports.iter().filter(|i| i.public || open);
+        imports.find_map(|i| {
+            let file = cx.module(&i.module, file)?;
+            let export = self.export(cx, &file, name, ty, seen)?;
+            let listed = |names: &Vec<String>| export.listed(names, name);
+            i.names.as_ref().is_none_or(listed).then_some(export)
+        })
+    }
 }
 
-fn diagnostic(
-    lines: &Lines,
-    start: usize,
-    end: usize,
-    severity: DiagnosticSeverity,
-    message: String,
-) -> Diagnostic {
-    Diagnostic {
-        range: lines.range(start, end),
-        severity: Some(severity),
-        source: Some(SOURCE.to_string()),
-        message,
-        ..Diagnostic::default()
+struct Export {
+    def: Def,
+    // The declaration it belongs to, whose members are imported along with it.
+    owner: String,
+}
+
+impl Export {
+    fn listed(&self, names: &[String], name: &str) -> bool {
+        names.iter().any(|n| n == name || *n == self.owner)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use prism::{default_roots, with_prelude};
-    use std::path::Path;
-    use std::thread;
-
-    #[test]
-    fn declaration_hovers_keep_imports_and_skip_shadowed_locals() {
-        thread::Builder::new()
-            .stack_size(crate::STACK)
-            .spawn(|| {
-                let text = "import Data.List (reverse)\nfn f() = reverse([1])\nfn g(reverse : Int) = reverse\n";
-                let full = with_prelude(text);
-                let result = declaration_hovers(
-                    &full,
-                    &default_roots(Path::new(".")),
-                    &Config::default(),
-                    full.len() - text.len(),
-                ).unwrap();
-                let start = text.find("reverse([").unwrap();
-                let end = text.rfind("reverse").unwrap();
-                let spans = result.typespans.spans;
-                assert!(spans.iter().any(|s| s.start == start && s.rendered.contains("List")));
-                assert!(!spans.iter().any(|s| s.start == end));
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+// The declaration of `name` in a file, with the item it belongs to. A type and
+// its constructor may share a name, and `ty` says which is meant.
+fn declared<'a>(
+    syntax: &'a Syntax,
+    name: &str,
+    ty: bool,
+    private: bool,
+) -> Option<(&'a str, (usize, usize))> {
+    let items = || {
+        let items = syntax.items.iter();
+        items.filter(|i| (i.public || private) && i.kind != SymbolKind::OBJECT)
+    };
+    let item = || {
+        let mut items = items();
+        items.find(|i| i.name == name).map(|i| (&*i.name, i.sel))
+    };
+    let member = || {
+        items().filter(|i| private || !i.opaque).find_map(|i| {
+            let mut members = i.members.iter();
+            members.find(|m| m.name == name).map(|m| (&*i.name, m.sel))
+        })
+    };
+    if ty {
+        item().or_else(member)
+    } else {
+        member().or_else(item)
     }
 }

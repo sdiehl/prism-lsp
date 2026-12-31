@@ -15,7 +15,11 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_prism-lsp"))
+        Self::spawn(&mut Command::new(env!("CARGO_BIN_EXE_prism-lsp")))
+    }
+
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command
             .env(
                 "XDG_CACHE_HOME",
                 Path::new(env!("CARGO_TARGET_TMPDIR")).join("cache"),
@@ -276,4 +280,53 @@ fn package_and_adjacent_modules_resolve_from_a_nested_document() {
         let target = location["uri"].as_str().unwrap_or_default();
         assert!(target.ends_with(file), "{name}: {location}");
     }
+}
+
+#[test]
+fn unsaved_text_is_scoped_and_survives_a_lexical_error() {
+    let uri = "file:///nowhere/Draft.pr";
+    let text = "\
+class Label(a)
+  label : (a) -> String
+
+instance labelInt : Label(Int)
+  fn label(n) = \"<{show(n)}>\"
+
+fn twice(n : Int) : Int =
+  let m = n + 1
+  let n = m + m
+  n
+";
+    let mut c = Client::start();
+    let doc = json!({ "uri": uri, "languageId": "prism", "version": 1, "text": text });
+    c.notify("textDocument/didOpen", json!({ "textDocument": doc }));
+    assert_eq!(c.diagnostics(), Vec::<Value>::new());
+
+    // The parameter of an instance's first method, from inside an interpolation.
+    let place = |line: u32, character: u32| json!({ "line": line, "character": character });
+    let n = c.at("textDocument/definition", uri, 4, 24);
+    assert_eq!(n["range"]["start"], place(4, 11));
+    // A rebinding shadows the parameter below it and not above.
+    let before = c.at("textDocument/definition", uri, 7, 10);
+    assert_eq!(before["range"]["start"], place(6, 9));
+    let after = c.at("textDocument/definition", uri, 9, 2);
+    assert_eq!(after["range"]["start"], place(8, 6));
+
+    change(&mut c, uri, 2, &text.replace("m + m", "\"open"));
+    assert_eq!(c.diagnostics().len(), 1);
+    let params = json!({ "textDocument": { "uri": uri } });
+    let symbols = c.request("textDocument/documentSymbol", params);
+    assert_eq!(symbols.as_array().unwrap().len(), 3, "{symbols}");
+}
+
+#[test]
+fn a_missing_compiler_is_reported() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prism-lsp"));
+    let mut c = Client::spawn(command.env("PRISM_LSP_PRISM", "/nowhere/prism"));
+    let doc =
+        json!({ "uri": "file:///nowhere/a.pr", "languageId": "prism", "version": 1, "text": "" });
+    c.notify("textDocument/didOpen", json!({ "textDocument": doc }));
+    let diags = c.diagnostics();
+    let message = diags[0]["message"].as_str().unwrap();
+    assert!(message.contains("needs Prism 0.42 or later"), "{message}");
 }

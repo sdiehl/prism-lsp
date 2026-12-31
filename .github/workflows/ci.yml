@@ -4,12 +4,24 @@ on:
   push:
   pull_request:
 
+env:
+  PRISM_VERSION: 0.42.0
+
 jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/toolchain
+      - name: Install Prism
+        run: |
+          set -euo pipefail
+          pkg="prism-${PRISM_VERSION}-x86_64-unknown-linux-gnu"
+          cd "$RUNNER_TEMP"
+          url="https://github.com/sdiehl/prism/releases/download/v${PRISM_VERSION}"
+          curl -fsSLO "$url/$pkg.tar.gz" -fsSLO "$url/$pkg.tar.gz.sha256"
+          sha256sum -c "$pkg.tar.gz.sha256"
+          tar -xzf "$pkg.tar.gz"
+          echo "$RUNNER_TEMP/$pkg" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy

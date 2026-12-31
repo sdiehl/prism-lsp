@@ -6,7 +6,10 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
-- Updated the embedded compiler, formatter and standard library to Prism v0.38.0.
+- The server runs the installed `prism` instead of embedding a compiler, so it follows your Prism version and builds without LLVM. It needs Prism 0.42 or later on `PATH`, or named by `PRISM_LSP_PRISM`.
+- Requests sent right after a change wait for that change to be checked.
+- Diagnostics no longer carry notes and help, which `prism check --json` does not report.
+- Hover shows no type for a variable that is never used, or while the file has a type error.
 
 ## [0.2.0] - 2026-12-25
 

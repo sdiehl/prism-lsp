@@ -1,13 +1,11 @@
 mod analysis;
+mod compiler;
 mod lines;
-mod locate;
-mod outline;
+mod syntax;
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -21,38 +19,34 @@ use lsp_types::request::{
     DocumentSymbolRequest, Formatting, GotoDefinition, HoverRequest, References,
 };
 use lsp_types::{
-    Diagnostic, DiagnosticSeverity, DocumentSymbol, DocumentSymbolResponse, GotoDefinitionResponse,
-    Hover, HoverContents, HoverProviderCapability, Location, MarkupContent, MarkupKind, OneOf,
-    Position, PublishDiagnosticsParams, ServerCapabilities, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextEdit, Url,
+    DocumentSymbol, DocumentSymbolResponse, GotoDefinitionResponse, Hover, HoverContents,
+    HoverProviderCapability, Location, MarkupContent, MarkupKind, OneOf, Position,
+    PublishDiagnosticsParams, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextEdit, Url,
 };
-use prism::SearchPath;
 
-use analysis::{Analysis, Def, Ref, analyze};
+use analysis::{Analysis, Checker, Def, Modules};
 use lines::Lines;
-use locate::{Files, search_for};
-use outline::{Item, doc_above, outline};
+use syntax::{Sense, doc_above};
 
 type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-// The compiler recurses deeply on large programs; give it room.
-const STACK: usize = 512 << 20;
 // Edits arriving within this window are checked once, at their final text.
 const SETTLE: Duration = Duration::from_millis(150);
+// How long a question about text still being checked waits for the answer.
+const PATIENCE: Duration = Duration::from_secs(10);
 // A hovered span longer than this is shown by its type alone.
 const LABEL_MAX: usize = 40;
 
 fn main() -> Res<()> {
+    if let Some(answer) = compiler::answer_probe() {
+        return answer;
+    }
     if std::env::args().any(|a| a == "--version") {
         println!("prism-lsp {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    thread::Builder::new()
-        .name("prism-lsp".into())
-        .stack_size(STACK)
-        .spawn(serve)?
-        .join()
-        .map_err(|_| "server thread panicked")?
+    serve()
 }
 
 fn serve() -> Res<()> {
@@ -67,22 +61,15 @@ fn serve() -> Res<()> {
         ..ServerCapabilities::default()
     };
     conn.initialize(serde_json::to_value(caps)?)?;
-    let analyses = Arc::default();
-    let files = Arc::new(Files::new());
+    let analyses = Arc::<Analyses>::default();
     let (jobs, rx) = crossbeam_channel::unbounded();
     {
-        let (sender, analyses, files) = (
-            conn.sender.clone(),
-            Arc::clone(&analyses),
-            Arc::clone(&files),
-        );
-        thread::Builder::new()
-            .name("prism-check".into())
-            .stack_size(STACK)
-            .spawn(move || worker(&rx, &sender, &analyses, &files))?;
+        let (sender, analyses) = (conn.sender.clone(), Arc::clone(&analyses));
+        thread::spawn(move || worker(&rx, &sender, &analyses));
     }
     let mut server = Server {
         docs: HashMap::new(),
+        modules: Modules::default(),
         analyses,
         jobs,
     };
@@ -117,22 +104,24 @@ fn serve() -> Res<()> {
 struct Doc {
     version: i32,
     text: String,
-    search: Arc<SearchPath>,
-    outline: Vec<Item>,
 }
 
 struct Job {
     uri: Url,
     version: i32,
     text: Option<String>,
-    search: Arc<SearchPath>,
 }
 
-type Analyses = Arc<Mutex<HashMap<Url, Arc<Analysis>>>>;
+#[derive(Default)]
+struct Analyses {
+    done: Mutex<HashMap<Url, Arc<Analysis>>>,
+    more: Condvar,
+}
 
 struct Server {
     docs: HashMap<Url, Doc>,
-    analyses: Analyses,
+    modules: Modules,
+    analyses: Arc<Analyses>,
     jobs: Sender<Job>,
 }
 
@@ -160,7 +149,6 @@ impl Server {
                     uri: p.text_document.uri,
                     version: doc.version,
                     text: None,
-                    search: doc.search,
                 };
                 Ok(self.jobs.send(job)?)
             }
@@ -169,34 +157,12 @@ impl Server {
     }
 
     fn update(&mut self, uri: Url, version: i32, text: String) -> Res<()> {
-        let search = match self.docs.get(&uri) {
-            Some(doc) => Arc::clone(&doc.search),
-            None => Arc::new(search_for(
-                &uri.to_file_path()
-                    .unwrap_or_else(|()| PathBuf::from("untitled.pr")),
-            )),
-        };
-        let prev = self
-            .docs
-            .remove(&uri)
-            .map(|d| d.outline)
-            .unwrap_or_default();
-        let outline = outline(&text).unwrap_or(prev);
         self.jobs.send(Job {
             uri: uri.clone(),
             version,
             text: Some(text.clone()),
-            search: Arc::clone(&search),
         })?;
-        self.docs.insert(
-            uri,
-            Doc {
-                version,
-                text,
-                search,
-                outline,
-            },
-        );
+        self.docs.insert(uri, Doc { version, text });
         Ok(())
     }
 
@@ -242,95 +208,117 @@ impl Server {
         }
     }
 
-    // The analysis of a document's current text, if the checker has caught up.
+    // The analysis of a document's current text, once the checker has caught up.
     fn current(&self, uri: &Url) -> Option<(&Doc, Arc<Analysis>)> {
         let doc = self.docs.get(uri)?;
-        let analysis = self.analyses.lock().ok()?.get(uri).cloned()?;
+        let behind = |done: &mut HashMap<Url, Arc<Analysis>>| {
+            done.get(uri).is_none_or(|a| a.version != doc.version)
+        };
+        let done = self.analyses.done.lock().ok()?;
+        let wait = self
+            .analyses
+            .more
+            .wait_timeout_while(done, PATIENCE, behind);
+        let analysis = wait.ok()?.0.get(uri).cloned()?;
         (analysis.version == doc.version).then_some((doc, analysis))
     }
 
-    fn hover(&self, uri: &Url, pos: Position) -> Option<Hover> {
+    fn hover(&mut self, uri: &Url, pos: Position) -> Option<Hover> {
         let (doc, analysis) = self.current(uri)?;
-        let lines = Lines::new(&doc.text);
+        let text = doc.text.clone();
+        let lines = Lines::new(&text);
         let at = lines.offset(pos);
-        let span = analysis.type_at(at)?;
-        let label = &doc.text[span.start..span.end];
-        let ty = &span.rendered;
-        let shown = match span.level.tag() {
-            "" | "patternvar" | "hole" | "logic" if is_label(label) => format!("{label} : {ty}"),
-            _ => ty.to_string(),
+        let (word, span, def, ty) = if let Some(name) = analysis.syntax.name_at(at) {
+            let local = matches!(name.sense, Sense::Local(_));
+            let def = self
+                .modules
+                .definition(&analysis, name)
+                .filter(|_| !local && name.sense != Sense::Module);
+            let word = name.text.rsplit('.').next()?;
+            let scheme = def
+                .as_ref()
+                .and_then(|d| analysis.scheme(d.file.as_deref(), word));
+            let ty = scheme.or_else(|| analysis.name_type(name));
+            (word, (name.start, name.end), def, ty)
+        } else if let Some((name, sel)) = analysis.syntax.declared_at(at) {
+            let def = Def {
+                file: None,
+                start: sel.0,
+                end: sel.1,
+            };
+            (name, sel, Some(def), analysis.scheme(None, name))
+        } else {
+            let (ty, span) = analysis.type_at(at)?;
+            (&text[span.0..span.1], span, None, Some(ty))
         };
-        let mut value = format!("```prism\n{shown}\n```");
-        let range = lines.range(span.start, span.end);
-        let target = match analysis.ref_at(at) {
-            Some(r) => r.local.is_none().then(|| r.target.clone()),
-            None => doc
-                .outline
-                .iter()
-                .find(|i| i.sel.0 <= at && at <= i.sel.1)
-                .map(|i| i.name.clone()),
-        };
-        if let Some(docs) = target.and_then(|t| docs_of(doc, &analysis, &t)) {
-            value.push_str("\n\n---\n\n");
-            value.push_str(&docs);
-        }
-        Some(Hover {
+        let code = ty.map(|ty| {
+            if is_label(word) {
+                format!("```prism\n{word} : {ty}\n```")
+            } else {
+                format!("```prism\n{ty}\n```")
+            }
+        });
+        let docs = def.and_then(|d| docs_of(&text, &d));
+        let parts: Vec<String> = code.into_iter().chain(docs).collect();
+        (!parts.is_empty()).then(|| Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value,
+                value: parts.join("\n\n---\n\n"),
             }),
-            range: Some(range),
+            range: Some(lines.range(span.0, span.1)),
         })
     }
 
-    fn definition(&self, uri: &Url, pos: Position) -> Option<Location> {
-        let (doc, analysis) = self.current(uri)?;
-        let r = analysis.ref_at(Lines::new(&doc.text).offset(pos))?;
-        match r.local {
-            Some(binder) => {
-                let site = analysis.refs.iter().find(|s| s.start == binder)?;
-                let lines = Lines::new(&doc.text);
-                Some(Location::new(
-                    uri.clone(),
-                    lines.range(site.start, site.end),
-                ))
-            }
-            None => location(uri, doc, analysis.def(&r.target)?),
+    // The definition of the name at an offset, which may be the name itself.
+    fn target(&mut self, analysis: &Analysis, at: usize) -> Option<Def> {
+        if let Some(name) = analysis.syntax.name_at(at) {
+            return self.modules.definition(analysis, name);
         }
+        let (_, (start, end)) = analysis.syntax.declared_at(at)?;
+        Some(Def {
+            file: None,
+            start,
+            end,
+        })
     }
 
-    fn references(&self, uri: &Url, pos: Position, with_decl: bool) -> Option<Vec<Location>> {
+    fn definition(&mut self, uri: &Url, pos: Position) -> Option<Location> {
         let (doc, analysis) = self.current(uri)?;
-        let lines = Lines::new(&doc.text);
+        let text = doc.text.clone();
+        let def = self.target(&analysis, Lines::new(&text).offset(pos))?;
+        location(uri, &text, &def)
+    }
+
+    fn references(&mut self, uri: &Url, pos: Position, with_decl: bool) -> Option<Vec<Location>> {
+        let (doc, analysis) = self.current(uri)?;
+        let text = doc.text.clone();
+        let lines = Lines::new(&text);
         let at = lines.offset(pos);
-        let here = |r: &Ref| Location::new(uri.clone(), lines.range(r.start, r.end));
-        if let Some(binder) = analysis.ref_at(at).and_then(|r| r.local) {
-            let locs = analysis
-                .refs
-                .iter()
-                .filter(|r| r.local == Some(binder) && (with_decl || r.start != binder))
-                .map(here)
-                .collect();
-            return Some(locs);
-        }
-        let target = match analysis.ref_at(at) {
-            Some(r) => r.target.clone(),
-            None => decl_at(&doc.outline, at)?,
+        let last = |text: &str| text.rsplit('.').next().map(str::to_string);
+        let syntax = &analysis.syntax;
+        let word = match syntax.name_at(at) {
+            Some(name) => last(&name.text),
+            None => syntax.declared_at(at).map(|(name, _)| name.to_string()),
         };
-        let mut locs: Vec<Location> = analysis
-            .refs
-            .iter()
-            .filter(|r| r.local.is_none() && r.target == target)
-            .map(here)
-            .collect();
+        let def = self.target(&analysis, at)?;
+        let mut locs = Vec::new();
         if with_decl {
-            locs.extend(analysis.def(&target).and_then(|d| location(uri, doc, d)));
+            locs.extend(location(uri, &text, &def));
+        }
+        for name in syntax.names.iter().filter(|n| last(&n.text) == word) {
+            let binder = def.file.is_none() && name.start == def.start;
+            if !binder && self.modules.definition(&analysis, name).as_ref() == Some(&def) {
+                locs.push(Location::new(
+                    uri.clone(),
+                    lines.range(name.start, name.end),
+                ));
+            }
         }
         Some(locs)
     }
 
     fn symbols(&self, uri: &Url) -> Option<Vec<DocumentSymbol>> {
-        let doc = self.docs.get(uri)?;
+        let (doc, analysis) = self.current(uri)?;
         let lines = Lines::new(&doc.text);
         #[allow(deprecated)]
         let sym = |name: &str, kind, span: (usize, usize), sel: (usize, usize), children| {
@@ -346,7 +334,9 @@ impl Server {
             }
         };
         Some(
-            doc.outline
+            analysis
+                .syntax
+                .items
                 .iter()
                 .map(|i| {
                     let members = i
@@ -370,7 +360,7 @@ impl Server {
         let Some(doc) = self.docs.get(uri) else {
             return Ok(None);
         };
-        let formatted = prism::format(&doc.text)?;
+        let formatted = compiler::format(&doc.text)?;
         if formatted == doc.text {
             return Ok(Some(Vec::new()));
         }
@@ -379,71 +369,45 @@ impl Server {
     }
 }
 
-// The declaration whose name the cursor is on, as a reference target.
-fn decl_at(items: &[Item], at: usize) -> Option<String> {
-    items
-        .iter()
-        .flat_map(|i| {
-            std::iter::once((&i.name, i.sel)).chain(i.members.iter().map(|m| (&m.name, m.sel)))
-        })
-        .find(|(_, (s, e))| *s <= at && at <= *e)
-        .map(|(name, _)| name.clone())
-}
-
-// The doc comment above a name's definition.
-fn docs_of(doc: &Doc, analysis: &Analysis, target: &str) -> Option<String> {
-    let def = analysis.def(target)?;
+// The doc comment above a definition.
+fn docs_of(text: &str, def: &Def) -> Option<String> {
     match &def.file {
-        None => doc_above(&doc.text, def.start),
+        None => doc_above(text, def.start),
         Some(file) => doc_above(&std::fs::read_to_string(file).ok()?, def.start),
     }
 }
 
-fn location(uri: &Url, doc: &Doc, def: &Def) -> Option<Location> {
-    match &def.file {
-        None => Some(Location::new(
-            uri.clone(),
-            Lines::new(&doc.text).range(def.start, def.end),
-        )),
-        Some(file) => {
-            let text = std::fs::read_to_string(file).ok()?;
-            Some(Location::new(
-                Url::from_file_path(file).ok()?,
-                Lines::new(&text).range(def.start, def.end),
-            ))
-        }
-    }
+fn location(uri: &Url, text: &str, def: &Def) -> Option<Location> {
+    let Some(file) = &def.file else {
+        let range = Lines::new(text).range(def.start, def.end);
+        return Some(Location::new(uri.clone(), range));
+    };
+    let text = std::fs::read_to_string(file).ok()?;
+    let range = Lines::new(&text).range(def.start, def.end);
+    Some(Location::new(Url::from_file_path(file).ok()?, range))
 }
 
 fn is_label(text: &str) -> bool {
     text.len() <= LABEL_MAX && !text.contains(char::is_whitespace)
 }
 
-fn worker(rx: &Receiver<Job>, sender: &Sender<Message>, analyses: &Analyses, files: &Files) {
+fn worker(rx: &Receiver<Job>, sender: &Sender<Message>, analyses: &Analyses) {
+    let done = || analyses.done.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut checker = Checker::default();
     while let Ok(first) = rx.recv() {
         let mut pending = HashMap::from([(first.uri.clone(), first)]);
         while let Ok(job) = rx.recv_timeout(SETTLE) {
             pending.insert(job.uri.clone(), job);
         }
         for job in pending.into_values() {
-            let diagnostics = match &job.text {
-                None => {
-                    analyses.lock().map(|mut a| a.remove(&job.uri)).ok();
-                    Vec::new()
-                }
-                Some(text) => {
-                    let analysis = catch_unwind(AssertUnwindSafe(|| {
-                        analyze(&job.uri, job.version, text, &job.search, files)
-                    }))
-                    .unwrap_or_else(|_| crashed(job.version));
-                    let diagnostics = analysis.diagnostics.clone();
-                    analyses
-                        .lock()
-                        .map(|mut a| a.insert(job.uri.clone(), Arc::new(analysis)))
-                        .ok();
-                    diagnostics
-                }
-            };
+            let old = done().remove(&job.uri);
+            let mut diagnostics = Vec::new();
+            if let Some(text) = &job.text {
+                let analysis = checker.check(&job.uri, job.version, text, old.as_deref());
+                diagnostics.clone_from(&analysis.diagnostics);
+                done().insert(job.uri.clone(), Arc::new(analysis));
+                analyses.more.notify_all();
+            }
             let params = PublishDiagnosticsParams {
                 uri: job.uri,
                 diagnostics,
@@ -454,20 +418,6 @@ fn worker(rx: &Receiver<Job>, sender: &Sender<Message>, analyses: &Analyses, fil
                 return;
             }
         }
-    }
-}
-
-fn crashed(version: i32) -> Analysis {
-    let diagnostic = Diagnostic {
-        severity: Some(DiagnosticSeverity::ERROR),
-        source: Some("prism".into()),
-        message: "internal compiler error while checking this file (see the server log)".into(),
-        ..Diagnostic::default()
-    };
-    Analysis {
-        version,
-        diagnostics: vec![diagnostic],
-        ..Analysis::default()
     }
 }
 
